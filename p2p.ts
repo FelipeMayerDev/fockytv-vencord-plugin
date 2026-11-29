@@ -32,115 +32,137 @@ export function candidatePair(report: RTCStatsReport) {
     return pair ? `${report.get(pair.localCandidateId)?.candidateType ?? "?"}→${report.get(pair.remoteCandidateId)?.candidateType ?? "?"}` : "?";
 }
 
-// Único ponto de escolha do transporte: P2P se o dono avisou que aceita, senão o servidor (LiveKit).
-// Devolve o mesmo Viewing; se o P2P cair no meio, as faixas do servidor entram no mesmo MediaStream,
-// então tile, volume, selo de qualidade e miniaturas não percebem a troca.
+// Único ponto de escolha do transporte. A live abre sempre pelo servidor (LiveKit), na hora: o Discord conta um prazo
+// para a stream ficar pronta (video-stream-receiver-ready-timeout), e com o P2P na frente uma conexão que não fecha
+// (celular com CGNAT, sem TURN) só chegava ao servidor depois dele (29/11). Se o dono avisou que aceita P2P, a negociação
+// corre por trás e assume quando o vídeo direto já está chegando; aí a sessão do servidor fecha. O Viewing devolvido tem
+// um MediaStream próprio que espelha a fonte da vez, então tile, volume, selo de qualidade e miniaturas não percebem as
+// trocas. Se o P2P cair no meio, a live volta ao servidor do mesmo jeito.
 export async function watchPreferP2P(p2p: P2PSignal | undefined, owner: string, server: (onEnded: () => void) => Promise<Viewing>,
     onEnded: () => void, abort?: AbortSignal, options = p2pOptions): Promise<Viewing> {
-    if (!p2p?.ready(owner)) return server(onEnded);
-    abort?.throwIfAborted();
-    const pc = options.peer();
+    let current: Viewing | undefined = await server(onEnded);
+    if (!p2p?.ready(owner)) return current;
     const media = new MediaStream();
-    let fallback: Viewing | undefined, transport = "P2P", live = false, closed = false, dropped = false, switching = false, offered = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let fail!: (reason: string) => void, answer!: (sdp: string) => void, up!: () => void;
-    const failed = new Promise<never>((_, reject) => { fail = reason => reject(new Error(reason)); });
-    failed.catch(() => {});
-    const answered = new Promise<string>(resolve => { answer = resolve; });
-    const connected = new Promise<void>(resolve => { up = resolve; });
-    const within = <T>(promise: Promise<T>, ms: number, reason: string) => {
-        let timeout: ReturnType<typeof setTimeout> | undefined;
-        return Promise.race([promise, failed, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error(reason)), ms); })])
-            .finally(() => clearTimeout(timeout));
+    let source: MediaStream | undefined, transport = "servidor", closed = false;
+    let pc: RTCPeerConnection | undefined, off: (() => void) | undefined, offered = false, timer: ReturnType<typeof setTimeout> | undefined;
+    // O viewer LiveKit emite addtrack sem a faixa: espelha o conjunto inteiro a cada evento.
+    const mirror = () => {
+        const tracks = source?.getTracks() ?? [];
+        media.getTracks().filter(track => !tracks.includes(track)).forEach(track => media.removeTrack(track));
+        tracks.filter(track => !media.getTracks().includes(track)).forEach(track => media.addTrack(track));
+        media.dispatchEvent(new Event("addtrack"));
     };
-    const stop = (reason: string) => { if (live) void toServer(reason); else fail(reason); };
-    const off = p2p.on(message => {
-        // Só o dono a quem mandamos a offer fala nesta negociação (o servidor preenche o from).
-        if (message?.from !== owner) return;
-        if (message.type === "p2p-answer" && typeof message.sdp === "string") answer(message.sdp);
-        else if (message.type === "p2p-refused") stop(`recusado (${message.reason})`);
-        else if (message.type === "p2p-bye") stop("o dono encerrou o P2P");
-    });
-    pc.addEventListener("connectionstatechange", () => {
-        clearTimeout(timer);
-        if (pc.connectionState === "connected") up();
-        else if (pc.connectionState === "failed") stop("conexão P2P falhou");
-        else if (pc.connectionState === "disconnected") timer = setTimeout(() => stop("conexão P2P caiu"), options.disconnect);
-    });
+    const follow = (stream: MediaStream) => {
+        source?.removeEventListener("addtrack", mirror);
+        source?.removeEventListener("removetrack", mirror);
+        source = stream;
+        stream.addEventListener("addtrack", mirror);
+        stream.addEventListener("removetrack", mirror);
+        mirror();
+    };
     const drop = () => {
-        if (dropped) return;
-        dropped = true;
-        off();
+        off?.();
+        off = undefined;
         clearTimeout(timer);
-        pc.close();
+        pc?.close();
+        pc = undefined;
         if (offered) p2p.send({ type: "p2p-bye", to: owner });
+        offered = false;
     };
     const close = () => {
         if (closed) return;
         closed = true;
         abort?.removeEventListener("abort", close);
         drop();
-        fallback?.close();
+        current?.close();
+        current = undefined;
         media.getTracks().forEach(track => { track.stop(); media.removeTrack(track); });
-        fail("Transmissão cancelada.");
     };
-    async function toServer(reason: string) {
-        if (closed || switching) return;
-        switching = true;
+    // P2P que caiu depois de assumir: a live volta ao servidor; se nem ele tem a live, ela acabou de verdade.
+    async function back(reason: string) {
+        if (closed || transport !== "P2P") return;
         transport = "servidor";
-        console.info("FockyTV P2P: fallback para o servidor:", reason);
+        console.info("FockyTV P2P: voltando para o servidor:", reason);
         drop();
         try {
             const viewing = await server(onEnded);
             if (closed) { viewing.close(); return; }
-            fallback = viewing;
-            // O viewer LiveKit emite addtrack sem a faixa: espelha o conjunto inteiro a cada evento.
-            const mirror = () => {
-                const tracks = viewing.media.getTracks();
-                media.getTracks().filter(track => !tracks.includes(track)).forEach(track => media.removeTrack(track));
-                tracks.filter(track => !media.getTracks().includes(track)).forEach(track => media.addTrack(track));
-                media.dispatchEvent(new Event("addtrack"));
-            };
-            viewing.media.addEventListener("addtrack", mirror);
-            viewing.media.addEventListener("removetrack", mirror);
-            mirror();
+            current = viewing;
+            follow(viewing.media);
         } catch (error) {
-            // Se nem o servidor tem a live, ela acabou de verdade.
             console.warn("FockyTV P2P: servidor também falhou", error);
             if (!closed) { close(); onEnded(); }
         }
     }
-    abort?.addEventListener("abort", close, { once: true });
-    // As faixas dos receptores existem desde o addTransceiver; o vídeo vem antes, como pede o protocolo.
-    for (const kind of ["video", "audio"]) media.addTrack(pc.addTransceiver(kind, { direction: "recvonly" }).receiver.track);
-    try {
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription({ type: "offer", sdp: stereoOpus(offer.sdp ?? "") });
-        // Sem trickle: a offer vai com os candidatos que juntarmos em até 3 s.
-        await Promise.race([failed, new Promise<void>(resolve => {
-            const timeout = setTimeout(resolve, options.gather);
-            const check = () => { if (pc.iceGatheringState === "complete") { clearTimeout(timeout); resolve(); } };
-            pc.addEventListener("icegatheringstatechange", check);
-            check();
-        })]);
-        p2p.send({ type: "p2p-offer", to: owner, sdp: pc.localDescription!.sdp });
-        offered = true;
-        console.info("FockyTV P2P: offer enviada para", owner);
-        const sdp = await within(answered, options.answer, `sem resposta em ${options.answer / 1000} s`);
-        console.info("FockyTV P2P: resposta de", owner);
-        await pc.setRemoteDescription({ type: "answer", sdp });
-        await within(connected, options.connect, `sem conexão em ${options.connect / 1000} s após a resposta`);
-        live = true;
-    } catch (error: any) {
-        if (closed) throw new Error("Transmissão cancelada.");
-        console.info("FockyTV P2P: fallback para o servidor:", error?.message ?? error);
-        close();
-        return server(onEnded);
+    async function attempt() {
+        const peer = pc = options.peer();
+        let fail!: (reason: string) => void, answer!: (sdp: string) => void, up!: () => void;
+        const failed = new Promise<never>((_, reject) => { fail = reason => reject(new Error(reason)); });
+        failed.catch(() => {});
+        const answered = new Promise<string>(resolve => { answer = resolve; });
+        const connected = new Promise<void>(resolve => { up = resolve; });
+        const within = <T>(promise: Promise<T>, ms: number, reason: string) => {
+            let timeout: ReturnType<typeof setTimeout> | undefined;
+            return Promise.race([promise, failed, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error(reason)), ms); })])
+                .finally(() => clearTimeout(timeout));
+        };
+        const stop = (reason: string) => { if (transport === "P2P") void back(reason); else fail(reason); };
+        off = p2p!.on(message => {
+            // Só o dono a quem mandamos a offer fala nesta negociação (o servidor preenche o from).
+            if (message?.from !== owner) return;
+            if (message.type === "p2p-answer" && typeof message.sdp === "string") answer(message.sdp);
+            else if (message.type === "p2p-refused") stop(`recusado (${message.reason})`);
+            else if (message.type === "p2p-bye") stop("o dono encerrou o P2P");
+        });
+        peer.addEventListener("connectionstatechange", () => {
+            clearTimeout(timer);
+            if (peer.connectionState === "connected") up();
+            else if (peer.connectionState === "failed") stop("conexão P2P falhou");
+            else if (peer.connectionState === "disconnected") timer = setTimeout(() => stop("conexão P2P caiu"), options.disconnect);
+        });
+        const direct = new MediaStream();
+        // As faixas dos receptores existem desde o addTransceiver; o vídeo vem antes, como pede o protocolo.
+        for (const kind of ["video", "audio"]) direct.addTrack(peer.addTransceiver(kind, { direction: "recvonly" }).receiver.track);
+        const video = direct.getTracks()[0];
+        // A faixa recebida nasce muda e só desmuta quando o primeiro RTP chega: é o sinal de que trocar não deixa o tile preto.
+        const flowing = new Promise<void>(resolve => { if (!video.muted) resolve(); else video.addEventListener("unmute", () => resolve(), { once: true }); });
+        try {
+            const offer = await peer.createOffer();
+            await peer.setLocalDescription({ type: "offer", sdp: stereoOpus(offer.sdp ?? "") });
+            // Sem trickle: a offer vai com os candidatos juntados no prazo.
+            await Promise.race([failed, new Promise<void>(resolve => {
+                const timeout = setTimeout(resolve, options.gather);
+                const check = () => { if (peer.iceGatheringState === "complete") { clearTimeout(timeout); resolve(); } };
+                peer.addEventListener("icegatheringstatechange", check);
+                check();
+            })]);
+            if (closed) return;
+            p2p!.send({ type: "p2p-offer", to: owner, sdp: peer.localDescription!.sdp });
+            offered = true;
+            console.info("FockyTV P2P: offer enviada para", owner);
+            const sdp = await within(answered, options.answer, `sem resposta em ${options.answer / 1000} s`);
+            console.info("FockyTV P2P: resposta de", owner);
+            await peer.setRemoteDescription({ type: "answer", sdp });
+            await within(connected.then(() => flowing), options.connect, `sem vídeo direto em ${options.connect / 1000} s após a resposta`);
+            if (closed || pc !== peer) return;
+            transport = "P2P";
+            follow(direct);
+            const previous = current;
+            current = undefined;
+            previous?.close();
+            void peer.getStats().then(report => console.info("FockyTV P2P: conectado,", candidatePair(report))).catch(() => {});
+        } catch (error: any) {
+            if (closed || pc !== peer) return;
+            console.info("FockyTV P2P: seguindo pelo servidor:", error?.message ?? error);
+            drop();
+        }
     }
-    void pc.getStats().then(report => console.info("FockyTV P2P: conectado,", candidatePair(report))).catch(() => {});
+    abort?.addEventListener("abort", close, { once: true });
+    follow(current.media);
+    void attempt();
     return {
         media, close,
-        getStats: () => fallback ? fallback.getStats() : pc.getStats(),
+        getStats: () => transport === "P2P" && pc ? pc.getStats() : current?.getStats() ?? Promise.resolve(new Map() as unknown as RTCStatsReport),
         transport: () => transport
     };
 }

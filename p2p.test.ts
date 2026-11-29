@@ -13,6 +13,8 @@ class FakeStream extends EventTarget {
 (globalThis as any).MediaStream ??= FakeStream;
 
 const track = (kind: string) => ({ kind, stopped: false, stop() { this.stopped = true; } });
+// A faixa de um receptor nasce muda e desmuta no primeiro RTP.
+const received = (kind: string) => Object.assign(new EventTarget(), { kind, muted: true, stopped: false, stop() { this.stopped = true; } });
 class FakePeer extends EventTarget {
     connectionState = "new";
     iceGatheringState = "new";
@@ -20,7 +22,9 @@ class FakePeer extends EventTarget {
     remote?: { type: string; sdp: string; };
     closed = false;
     kinds: string[] = [];
-    addTransceiver(kind: string) { this.kinds.push(kind); return { receiver: { track: track(kind) } }; }
+    tracks: any[] = [];
+    addTransceiver(kind: string) { this.kinds.push(kind); const t = received(kind); this.tracks.push(t); return { receiver: { track: t } }; }
+    flow() { this.tracks[0].muted = false; this.tracks[0].dispatchEvent(new Event("unmute")); }
     async createOffer() { return { type: "offer", sdp: "v=0\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n" }; }
     async setLocalDescription(description: any) {
         this.localDescription = description;
@@ -59,9 +63,23 @@ test("sem p2p-ready do dono vai direto ao servidor", async () => {
     assert.equal(await watchPreferP2P(undefined, "222222", t.server, t.onEnded, undefined, t.options).then(() => t.servers.length), 2);
 });
 
-test("offer recvonly com estéreo, resposta só do dono, conecta e encerra com bye", async () => {
+// Até o P2P assumir: abre pelo servidor, negocia por trás e só troca com vídeo direto chegando.
+async function upgraded(t: ReturnType<typeof setup>) {
+    const viewing = await watchPreferP2P(t.signal, "222222", t.server, t.onEnded, undefined, t.options);
+    await t.offered();
+    t.emit({ type: "p2p-answer", from: "222222", sdp: "answer" });
+    await tick();
+    t.peers[0].state("connected");
+    t.peers[0].flow();
+    await tick();
+    return viewing;
+}
+
+test("abre pelo servidor na hora e o P2P assume só com vídeo direto chegando", async () => {
     const t = setup();
-    const pending = watchPreferP2P(t.signal, "222222", t.server, t.onEnded, undefined, t.options);
+    const viewing = await watchPreferP2P(t.signal, "222222", t.server, t.onEnded, undefined, t.options);
+    assert.equal(viewing.transport?.(), "servidor", "o prazo do Discord nunca espera o P2P");
+    assert.deepEqual(viewing.media.getTracks(), t.servers[0].media.getTracks());
     await t.offered();
     const peer = t.peers[0];
     assert.deepEqual(peer.kinds, ["video", "audio"]);
@@ -73,72 +91,84 @@ test("offer recvonly com estéreo, resposta só do dono, conecta e encerra com b
     t.emit({ type: "p2p-answer", from: "222222", sdp: "answer" });
     await tick();
     assert.deepEqual(peer.remote, { type: "answer", sdp: "answer" });
+    let events = 0;
+    viewing.media.addEventListener("addtrack", () => events++);
     peer.state("connected");
-    const viewing = await pending;
+    await tick();
+    assert.equal(viewing.transport?.(), "servidor", "conectado sem RTP ainda deixaria o tile preto");
+    peer.flow();
+    await tick();
     assert.equal(viewing.transport?.(), "P2P");
     assert.deepEqual(viewing.media.getTracks().map(track => track.kind), ["video", "audio"]);
+    assert.ok(events > 0, "tile e áudio ouvem a troca");
+    assert.ok(t.servers[0].closed, "o servidor para de carregar o vídeo");
     assert.ok((await viewing.getStats()).has("p2p"));
-    assert.equal(t.servers.length, 0);
     viewing.close();
     assert.ok(peer.closed);
     assert.deepEqual(t.sent.at(-1), { type: "p2p-bye", to: "222222" });
     assert.equal(t.listeners.size, 0);
+    assert.equal(t.ended(), 0);
 });
 
-test("recusa, falta de resposta e falta de conexão caem no servidor", async () => {
+test("recusa, falta de resposta e falta de vídeo direto seguem pelo servidor", async () => {
     for (const [name, act] of [
         ["recusado", (t: ReturnType<typeof setup>) => t.emit({ type: "p2p-refused", from: "222222", reason: "full" })],
         ["sem resposta", () => {}],
         ["sem conexão", (t: ReturnType<typeof setup>) => t.emit({ type: "p2p-answer", from: "222222", sdp: "answer" })]
     ] as const) {
         const t = setup();
-        const pending = watchPreferP2P(t.signal, "222222", t.server, t.onEnded, undefined, t.options);
+        const viewing = await watchPreferP2P(t.signal, "222222", t.server, t.onEnded, undefined, t.options);
         await t.offered();
         act(t);
-        const viewing = await pending;
+        await tick(60);
+        assert.equal(viewing.transport?.(), "servidor", name);
         assert.equal(t.servers.length, 1, name);
-        assert.equal(viewing.media, t.servers[0].media as any, name);
+        assert.equal(t.servers[0].closed, false, name);
+        assert.deepEqual(viewing.media.getTracks(), t.servers[0].media.getTracks(), name);
         assert.ok(t.peers[0].closed, name);
         assert.equal(t.listeners.size, 0, name);
+        assert.deepEqual(t.sent.at(-1), { type: "p2p-bye", to: "222222" }, name);
+        viewing.close();
     }
 });
 
-test("P2P que cai no meio troca para o servidor no mesmo MediaStream", async () => {
+test("P2P que cai no meio volta para o servidor no mesmo MediaStream", async () => {
     for (const fail of [(peer: FakePeer) => peer.state("failed"), (peer: FakePeer) => peer.state("disconnected"), (_: FakePeer, t: ReturnType<typeof setup>) => t.emit({ type: "p2p-bye", from: "222222" })]) {
         const t = setup();
-        const pending = watchPreferP2P(t.signal, "222222", t.server, t.onEnded, undefined, t.options);
-        await t.offered();
-        t.emit({ type: "p2p-answer", from: "222222", sdp: "answer" });
-        await tick();
-        t.peers[0].state("connected");
-        const viewing = await pending;
+        const viewing = await upgraded(t);
+        assert.equal(viewing.transport?.(), "P2P");
         let events = 0;
         viewing.media.addEventListener("addtrack", () => events++);
         fail(t.peers[0], t);
         await tick(40);
         assert.equal(viewing.transport?.(), "servidor");
         assert.ok(t.peers[0].closed);
-        assert.deepEqual(viewing.media.getTracks(), t.servers[0].media.getTracks());
+        assert.equal(t.servers.length, 2);
+        assert.deepEqual(viewing.media.getTracks(), t.servers[1].media.getTracks());
         assert.ok(events > 0, "tile e áudio ouvem a troca");
         assert.ok((await viewing.getStats()).has("sfu"));
         // Faixa nova do servidor (o áudio chega depois) também é espelhada.
-        t.servers[0].media.addTrack(track("audio"));
-        t.servers[0].media.dispatchEvent(new Event("addtrack"));
+        t.servers[1].media.addTrack(track("audio"));
+        t.servers[1].media.dispatchEvent(new Event("addtrack"));
         assert.equal(viewing.media.getTracks().length, 2);
         viewing.close();
-        assert.ok(t.servers[0].closed);
+        assert.ok(t.servers[1].closed);
         assert.equal(t.ended(), 0);
     }
 });
 
-test("servidor sem a live depois da queda encerra; cancelar durante a negociação não cai no servidor", async () => {
+test("servidor sem a live depois da queda encerra; fechar durante a negociação encerra o P2P", async () => {
     const t = setup();
-    const pending = watchPreferP2P(t.signal, "222222", async () => { throw new Error("A live terminou."); }, t.onEnded, undefined, t.options);
+    let first = true;
+    const server = async (onEnded: () => void) => { if (first) { first = false; return t.server(); } throw new Error("A live terminou."); };
+    const viewing = await watchPreferP2P(t.signal, "222222", server, t.onEnded, undefined, t.options);
     await t.offered();
     t.emit({ type: "p2p-answer", from: "222222", sdp: "answer" });
     await tick();
     t.peers[0].state("connected");
-    const viewing = await pending;
+    t.peers[0].flow();
+    await tick();
+    assert.equal(viewing.transport?.(), "P2P");
     t.emit({ type: "p2p-bye", from: "222222" });
     await tick();
     assert.equal(t.ended(), 1);
@@ -146,12 +176,13 @@ test("servidor sem a live depois da queda encerra; cancelar durante a negociaç�
 
     const other = setup();
     const controller = new AbortController();
-    const cancelled = watchPreferP2P(other.signal, "222222", other.server, other.onEnded, controller.signal, other.options);
+    const watching = await watchPreferP2P(other.signal, "222222", other.server, other.onEnded, controller.signal, other.options);
     await other.offered();
     controller.abort();
-    await assert.rejects(cancelled, /cancelada/);
-    assert.equal(other.servers.length, 0);
     assert.ok(other.peers[0].closed);
+    assert.ok(other.servers[0].closed);
+    assert.equal(watching.media.getTracks().length, 0);
+    assert.deepEqual(other.sent.at(-1), { type: "p2p-bye", to: "222222" });
 });
 
 test("SDP estéreo e par de candidatos", () => {
