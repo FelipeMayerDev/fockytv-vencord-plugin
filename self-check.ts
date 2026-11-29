@@ -561,7 +561,8 @@ async function checkUpdates() {
         http = 503;
         await assert.rejects(installUpdate(directory), /HTTP 503/);
         http = 200;
-        assert.deepEqual(await installUpdate(directory, "insider"), { started: true });
+        writeFileSync(metadata, JSON.stringify({ ...state, client: "discord" }));
+        assert.deepEqual(await installUpdate(directory, "insider", { client: "vesktop", target: root }), { started: true }, "The client the button runs in wins over the last install's");
         await assert.rejects(installUpdate(directory), /em andamento/);
         const finished = join(root, ".fockytv-updater", "finished.json");
         for (let i = 0; i < 100 && !existsSync(finished); i++) await new Promise(resolve => setTimeout(resolve, 20));

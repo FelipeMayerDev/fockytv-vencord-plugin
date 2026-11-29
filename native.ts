@@ -20,7 +20,13 @@ import { serverUrl, streamKey } from "./protocol";
 import { checkUpdate as check, installUpdate as install } from "./updater";
 
 export function checkUpdate(_: IpcMainInvokeEvent, branch = "main") { return check(__dirname, branch); }
-export function installUpdate(_: IpcMainInvokeEvent, branch = "main") { return install(__dirname, branch); }
+// Discord e Vesktop podem usar o mesmo checkout, e o fockytv-update.json é o da última instalação: clicado no Vesktop,
+// é o Vesktop que se atualiza e reabre. O caminho do Discord não cria o dist/package.json que o Vesktop exige (sem ele o
+// Vesktop baixa o Vencord oficial por cima) e tentava reabrir o Discord (29/11).
+export function installUpdate(_: IpcMainInvokeEvent, branch = "main") {
+    const vesktop = /(^|[\\/])vesktop(\.exe)?$/i.test(process.execPath);
+    return install(__dirname, branch, vesktop ? { client: "vesktop", target: app.getPath("userData") } : undefined);
+}
 
 // ── Guarda de boot: queda seguida de queda na inicialização desativa o plugin, nunca o Discord ──
 // Este módulo é carregado no boot do main, antes de o renderer ler as configurações: a
