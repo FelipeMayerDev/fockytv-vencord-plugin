@@ -56,11 +56,13 @@ export async function checkUpdate(directory: string, branch = "main") {
         { available: boolean; branch: string; revision: string; version?: number; current?: number; changes?: string[]; };
 }
 
-export async function installUpdate(directory: string, branch = "main") {
+// running: o cliente em que o botão foi clicado, quando difere do registro (ver native.ts).
+export async function installUpdate(directory: string, branch = "main", running?: Pick<Installation, "client" | "target">) {
     if (installing) throw new Error("Uma atualização já está em andamento.");
     installing = true;
     try {
         const state = installation(directory);
+        const { client, target } = running ?? state;
         const revision = await latestRevision(branch);
         if (revision === state.revision && branch === (state.branch ?? "main")) { installing = false; return { started: false }; }
         const response = await fetch(`https://raw.githubusercontent.com/${repository}/${revision}/installer/install.mjs`, { signal: AbortSignal.timeout(30_000) });
@@ -74,7 +76,7 @@ export async function installUpdate(directory: string, branch = "main") {
         renameSync(`${file}.download`, file);
         const log = openSync(join(folder, "update.log"), "w", 0o600);
         try {
-            const child = spawn(state.node, [file, "--client", state.client, "--source", state.source, "--target", state.target,
+            const child = spawn(state.node, [file, "--client", client, "--source", state.source, "--target", target,
                 "--branch", branch, "--revision", revision,
                 "--restart", process.env.APPIMAGE || process.execPath], {
                 detached: true, windowsHide: true, stdio: ["ignore", log, log]
