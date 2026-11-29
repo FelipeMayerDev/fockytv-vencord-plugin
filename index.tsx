@@ -36,6 +36,7 @@ import { LivePublisher, Request, Session } from "./session";
 import { soundboardClip, SoundboardClip } from "./soundboard";
 import { thumbnail } from "./thumbnail";
 import { watchPluginUpdates } from "./update-events";
+import { watchPreferP2P } from "./p2p";
 import { loadLivekit, proxySocket, receivedQuality, Viewing, watchLive } from "./viewer";
 import { watchParty } from "./watch-party";
 import { useWatch, WatchControls, WatchPartyPanel } from "./watch-party-panel";
@@ -303,10 +304,18 @@ const nickname = () => streamKey(UserStore.getCurrentUser()?.username || "");
 let cameraSync: ReturnType<typeof setTimeout> | undefined;
 const scheduleCamera = () => { clearTimeout(cameraSync); cameraSync = setTimeout(syncCamera, 0); };
 const publishers = new class extends Map<"screen" | "camera", LivePublisher> {
-    set(kind: "screen" | "camera", session: LivePublisher) { super.set(kind, session); scheduleCamera(); return this; }
-    delete(kind: "screen" | "camera") { const deleted = super.delete(kind); scheduleCamera(); return deleted; }
-    clear() { super.clear(); scheduleCamera(); }
+    set(kind: "screen" | "camera", session: LivePublisher) { super.set(kind, session); scheduleCamera(); syncGpuPriority(); return this; }
+    delete(kind: "screen" | "camera") { const deleted = super.delete(kind); scheduleCamera(); syncGpuPriority(); return deleted; }
+    clear() { super.clear(); scheduleCamera(); syncGpuPriority(); }
 }();
+// GPU do cliente em HIGH enquanto houver live (Windows; ver native.ts).
+let gpuHigh = false;
+function syncGpuPriority() {
+    const live = publishers.size > 0;
+    if (!IS_WINDOWS || live === gpuHigh) return;
+    gpuHigh = live;
+    Native.gpuPriority(live).catch(error => console.warn("FockyTV: prioridade de GPU", error));
+}
 let cameraShown = false;
 function syncCamera() {
     const active = publishers.has("camera");
@@ -655,7 +664,8 @@ async function startWatch(key: string) {
         let viewer = "";
         try { viewer = nickname(); } catch { }
         const ended = () => { if (watching.get(key) === entry) endWatch(key); };
-        const viewing = await watchLive(livekit, request, serverBase(), room, viewer, ended, entry.controller.signal);
+        const viewing = await watchPreferP2P(watch.p2p, ownerOf(key),
+            onEnded => watchLive(livekit, request, serverBase(), room, viewer, onEnded, entry.controller.signal), ended, entry.controller.signal);
         if (watching.get(key) !== entry) { viewing.close(); return; }
         entry.viewing = viewing;
         logVideoEvent("screen-ready", entry);
@@ -825,7 +835,7 @@ async function openCapture(kind: "screen" | "camera", source?: DiscordSource, qu
             const sourceId = source ? captureConstraints(source, selected.fps, selected.resolution).video.mandatory.chromeMediaSourceId : "screen:-1:0";
             if (!IS_WINDOWS && sound && capture.getAudioTracks().length)
                 void Native.unmuteShareAudio().then(count => { if (count) console.warn("FockyTV: sink de áudio do Vesktop estava mutado; desmutado."); }).catch(error => console.warn("FockyTV: verificar áudio do Vesktop", error));
-            releaseAudio = await screenAudio(Native, capture, sourceId, sound, IS_WINDOWS, error => {
+            releaseAudio = await screenAudio(Native, capture, sourceId, sound, error => {
                 console.error("FockyTV: áudio", error);
                 void showNotification({ title: "FockyTV: áudio interrompido", body: String(error) });
             });
@@ -1138,9 +1148,11 @@ function reportText(value: { samples: unknown; events: unknown[]; }, _replacer: 
 }
 
 function StreamDiagnostics({ player }: { player: Session | null; }) {
-    type Source = { label: string; getStats(): Promise<RTCStatsReport>; };
+    type Source = { label: string; getStats(): Promise<RTCStatsReport>; transport?(): string; };
     type Sample = {
-        at: string; streams: { label: string; metrics: ReturnType<typeof videoStats>; error?: string; }[];
+        at: string;
+        // transport: "P2P" ou "servidor" (LiveKit) a cada amostra, porque o P2P pode cair para o servidor no meio.
+        streams: { label: string; transport?: string; metrics: ReturnType<typeof videoStats>; error?: string; }[];
         state: { inVoiceChannel: boolean; screenConnections: number; cameraConnections: number; publishing: string[]; watchParty: boolean; liveStyle: string; };
         videos: ReturnType<typeof videoElementsSnapshot>;
         runtime: Awaited<ReturnType<typeof Native.runtimeDiagnostics>> | { error: string; };
@@ -1151,7 +1163,7 @@ function StreamDiagnostics({ player }: { player: Session | null; }) {
     const screen = publishers.get("screen");
     const available: Source[] = screen instanceof LivePublisher ? [{ label: "Envio da tela", getStats: () => screen.getStats() }] : [];
     for (const { viewing } of watching.values())
-        if (viewing) available.push({ label: `Recepção da live ${available.length + 1}`, getStats: () => viewing.getStats() });
+        if (viewing) available.push({ label: `Recepção da live ${available.length + 1}`, getStats: () => viewing.getStats(), transport: () => viewing.transport?.() ?? "servidor" });
     for (const { viewing } of cameraViewers.values())
         if (viewing) available.push({ label: `Recepção da câmera ${available.length + 1}`, getStats: () => viewing.getStats() });
     if (player) available.push({ label: "Recepção do player", getStats: () => player.pc.getStats() });
@@ -1180,7 +1192,7 @@ function StreamDiagnostics({ player }: { player: Session | null; }) {
                         const report = await source.getStats();
                         const metrics = videoStats(report, previous[index]);
                         previous[index] = report;
-                        return { label: source.label, metrics };
+                        return { label: source.label, transport: source.transport?.(), metrics };
                     } catch {
                         return { label: source.label, metrics: [], error: "Não foi possível ler esta conexão." };
                     }

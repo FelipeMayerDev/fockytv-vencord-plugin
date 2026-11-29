@@ -7,12 +7,13 @@ interface NativeAudio {
     stopAudio(id: string): Promise<void>;
 }
 
-export async function screenAudio(native: NativeAudio, capture: MediaStream, sourceId: string, enabled: boolean, windows: boolean, onError: (error: unknown) => void) {
+export async function screenAudio(native: NativeAudio, capture: MediaStream, sourceId: string, enabled: boolean, onError: (error: unknown) => void) {
     if (!enabled) {
         for (const track of capture.getAudioTracks()) { capture.removeTrack(track); track.stop(); }
         return;
     }
-    if (capture.getAudioTracks().length || !windows) return;
+    // Áudio que o seletor já trouxe (venmic do Vesktop) fica; sem ele, o capturador nativo (WASAPI ou PipeWire).
+    if (capture.getAudioTracks().length) return;
     const audio = await captureAudio(native, sourceId, onError);
     capture.addTrack(audio.track);
     return audio.stop;

@@ -9,6 +9,24 @@ export type Request = (url: string, method: "GET" | "POST" | "DELETE", key?: str
 // Som de tela é música/jogo: o padrão do WebRTC é voz mono (~32 kbps, com DTX). Pede estéreo a 128 kbps sem DTX.
 export const MUSIC_AUDIO_BITRATE = 128_000;
 
+// Codec da live: o primeiro com encoder de hardware na ordem do Fluxer e da interface web (AV1 > H.264 > VP9); sem
+// nenhum, H.264 (VP8 se o cliente não tiver H.264), que no benchmark segurou 30 FPS em software (OpenH264). VP9/AV1 em software custam muito mais CPU.
+// O encodingInfo exige bitrate no dicionário; sem ele o Chromium recusa a consulta e tudo parece software.
+const HARDWARE_PROBES = [["av1", "video/AV1"], ["h264", "video/H264;profile-level-id=42e01f"], ["h264", "video/H264;profile-level-id=640028"], ["vp9", "video/VP9"]];
+export async function shareCodec(): Promise<string> {
+    const supported = globalThis.RTCRtpSender?.getCapabilities("video")?.codecs.map(codec => codec.mimeType.toLowerCase()) ?? [];
+    for (const [codec, contentType] of HARDWARE_PROBES) {
+        if (!supported.includes(`video/${codec}`)) continue;
+        try {
+            const info = await navigator.mediaCapabilities.encodingInfo({ type: "webrtc", video: { contentType, width: 1920, height: 1080, framerate: 60, bitrate: MAX_BITRATE * 1_000_000 } });
+            if (info.supported && info.powerEfficient) return codec;
+        } catch { }
+    }
+    // Sem H.264 no WebRTC do cliente, o SDP cai para VP8 mas a faixa seria anunciada como h264: o SFU não acha o
+    // receiver e a live fica preta (2026-11-19). O livekit-client não confere H.264 sozinho.
+    return supported.includes("video/h264") ? "h264" : "vp8";
+}
+
 // Player WHEP do painel para lives antigas (não LiveKit): só recebe.
 export class Session {
     readonly pc = new RTCPeerConnection();
@@ -139,11 +157,11 @@ export class LivePublisher {
         // Jogo/vídeo: "motion" + maintain-framerate baixa a resolução antes do FPS. Com "balanced" a tela real
         // (encoder H.264 por software) caía para ~4 FPS no benchmark do Windows; assim segura 29 FPS (benchmark.md).
         if (track.kind === "video" && !this.camera) track.contentHint = "motion";
-        // Sem H.264 no WebRTC do cliente, o SDP cai para VP8 mas a faixa foi anunciada como h264: o SFU não
-        // acha o receiver e a live fica preta (2026-11-19). O livekit-client não confere H.264 sozinho.
-        const h264 = globalThis.RTCRtpSender?.getCapabilities?.("video")?.codecs.some(codec => codec.mimeType.toLowerCase() === "video/h264");
+        const videoCodec = track.kind === "video" ? await shareCodec() : "";
+        // AV1/VP9 sem camadas espaciais (o padrão do LiveKit é L3T3, três resoluções codificadas): só temporais.
+        const layers = videoCodec === "av1" || videoCodec === "vp9" ? { scalabilityMode: "L1T3" } : {};
         const publication = await this.room.localParticipant.publishTrack(track, track.kind === "video"
-            ? { source: this.camera ? Source.Camera : Source.ScreenShare, videoCodec: h264 ? "h264" : "vp8", backupCodec: false, simulcast: false, degradationPreference: "maintain-framerate", videoEncoding: encoding, screenShareEncoding: encoding }
+            ? { source: this.camera ? Source.Camera : Source.ScreenShare, videoCodec, ...layers, backupCodec: false, simulcast: false, degradationPreference: "maintain-framerate", videoEncoding: encoding, screenShareEncoding: encoding }
             : { source: Source.ScreenShareAudio, dtx: false, red: false, forceStereo: true, audioPreset: { maxBitrate: MUSIC_AUDIO_BITRATE } });
         this.tracks.set(track.kind, publication.track);
     }

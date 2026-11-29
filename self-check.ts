@@ -354,17 +354,15 @@ async function checkAudioTrack() {
         removeTrack: (track: MediaStreamTrack) => nativeTracks.splice(nativeTracks.indexOf(track), 1)
     } as unknown as MediaStream;
     const unsupported = {
-        startAudio: async () => { throw new Error("The Windows helper must not be called"); },
+        startAudio: async () => { throw new Error("The native capture must not be called"); },
         readAudio: async () => new Uint8Array(), stopAudio: async () => {}
     };
     const fail = (error: unknown) => { throw error; };
-    await screenAudio(unsupported, pickerCapture, "screen:0:0", true, false, fail);
-    await screenAudio(unsupported, pickerCapture, "screen:0:0", true, true, fail);
+    await screenAudio(unsupported, pickerCapture, "screen:0:0", true, fail);
     assert.deepEqual(nativeTracks, [existingAudio], "Keep audio supplied by the client's picker");
-    await screenAudio(unsupported, pickerCapture, "screen:0:0", false, false, fail);
+    await screenAudio(unsupported, pickerCapture, "screen:0:0", false, fail);
     assert.equal(nativeTracks.length, 0, "Disabled sound must remove picker-provided audio");
     assert.equal((existingAudio as unknown as { stopped: boolean; }).stopped, true);
-    await screenAudio(unsupported, pickerCapture, "screen:0:0", true, false, fail);
     const frames: Array<{ timestamp: number; closed: boolean; }> = [];
     let notifyFrame: () => void;
     const firstFrame = new Promise<void>(resolve => notifyFrame = resolve);
@@ -393,7 +391,7 @@ async function checkAudioTrack() {
         // O mix da tela inteira entrega pedaços quebrados (~750 frames).
         readAudio: async id => { assert.equal(id, "test"); return new Uint8Array(750 * 8); },
         stopAudio: async id => { assert.equal(id, "test"); stopped++; }
-    }, { getAudioTracks: () => [], addTrack: (track: MediaStreamTrack) => { addedTrack = track; } } as unknown as MediaStream, "screen:0:0", true, true, fail);
+    }, { getAudioTracks: () => [], addTrack: (track: MediaStreamTrack) => { addedTrack = track; } } as unknown as MediaStream, "screen:0:0", true, fail);
     const timeout = setTimeout(() => notifyFrame(), 2000);
     await firstFrame; clearTimeout(timeout);
     stop!(); stop!();

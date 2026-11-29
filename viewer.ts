@@ -86,7 +86,8 @@ export function loadLivekit(source: string, Socket: ReturnType<typeof proxySocke
     return module.exports;
 }
 
-export interface Viewing { media: MediaStream; getStats(): Promise<RTCStatsReport>; close(): void; }
+// transport só existe no viewer que tentou P2P (p2p.ts): "P2P" ou "servidor" depois de um fallback.
+export interface Viewing { media: MediaStream; getStats(): Promise<RTCStatsReport>; close(): void; transport?(): string; }
 interface RemoteTrack { mediaStreamTrack: MediaStreamTrack; getRTCStatsReport(): Promise<RTCStatsReport | undefined>; }
 
 // Resolução e FPS recebidos, com o FPS arredondado para 15/30/60 para o selo não mudar a cada medição.

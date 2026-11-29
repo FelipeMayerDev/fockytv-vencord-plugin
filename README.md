@@ -381,7 +381,10 @@ pasta de dados do cliente e é removida nos 45 s seguintes ao início do plugin.
 ## Limites
 
 - Tela/câmera publicam direto no LiveKit do servidor com o
-  `livekit-client` (H.264, sem simulcast).
+  `livekit-client`, sem simulcast. O codec é o primeiro com encoder de hardware
+  (AV1 > H.264 > VP9, consulta `mediaCapabilities`); sem nenhum, H.264.
+  No Windows, o processo de GPU do cliente fica com prioridade de GPU alta
+  enquanto houver live.
   O player do painel usa WHEP para lives antigas; lives `engine: livekit`,
   incluindo as publicadas pelo plugin, são assistidas pelo Go Live do Discord
   ou pelo site. Para isso o plugin embute o `livekit-client` 2.22.3
@@ -390,6 +393,12 @@ pasta de dados do cliente e é removida nos 45 s seguintes ao início do plugin.
   O UMD (`livekit-client.umd.js`, 594 KB) permanece embutido no bundle do
   renderer — custo conhecido do modelo de userplugin — mas só é executado ao
   assistir ou publicar uma live.
+- **P2P experimental (só assistir):** se o dono da live avisa `p2p-ready` na
+  sala `watch:<canal>` (hoje só o gravecord), o plugin negocia WebRTC direto com
+  ele (STUN Google/Cloudflare, sem TURN, sem trickle). Recusa, 4 s sem resposta,
+  8 s sem conectar ou queda no meio voltam para o LiveKit sem fechar o tile.
+  O diagnóstico de vídeo mostra `transport: "P2P"` ou `"servidor"` por amostra;
+  o console registra cada passo (`FockyTV P2P:`). O plugin não publica em P2P.
 - No Windows, respeita **Compartilhar áudio** no seletor do Discord. Uma janela
   captura o áudio do processo escolhido; uma tela mistura os aplicativos,
   excluindo Discord/Vesktop/FockyTV. O preview local é sempre silenciado.
@@ -397,7 +406,9 @@ pasta de dados do cliente e é removida nos 45 s seguintes ao início do plugin.
   informa o erro e preserva o vídeo.
 - No Linux/Vesktop, usa o áudio fornecido pelo seletor nativo/PipeWire,
   respeitando a opção de compartilhar sem som. Sem faixa de áudio fornecida
-  pelo cliente, transmite apenas vídeo; o helper Windows não é chamado.
+  pelo cliente (Discord desktop), grava pelo PipeWire (`pw-cat` + `pw-link`):
+  uma tela mistura os aplicativos, excluindo Discord/Vesktop/FockyTV; uma janela
+  no X11 (com `wmctrl`) só o processo dela. Os apps continuam nos alto-falantes.
 - O preview aparece como tile local na chamada do Discord. Usa a captura
   publicada, sem uma segunda sessão de vídeo ou reprodução do próprio áudio.
   O preview informa as dimensões ao Discord e aparece antes da negociação de rede.

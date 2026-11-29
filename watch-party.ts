@@ -36,6 +36,9 @@ export function watchParty({ base, fetch, Socket, makeAudio = () => new Audio() 
     const drawListeners = new Set<(message: object) => void>();
     const peers = new Set<string>();
     const soundListeners = new Set<(clip: SoundboardClip, from: string) => void>();
+    // Donos que aceitam P2P (p2p.ts); o resto das mensagens p2p-* vai para quem negocia.
+    const p2pReady = new Set<string>();
+    const p2pListeners = new Set<(message: any) => void>();
     const notify = () => subscribers.forEach(fn => fn());
     const position = () => watchPosition(state, performance.now() - receivedAt);
     const send = (message: object) => { if (connected && socket?.readyState === 1) socket.send(JSON.stringify(message)); };
@@ -136,7 +139,13 @@ export function watchParty({ base, fetch, Socket, makeAudio = () => new Audio() 
             if ((message?.type === "peer-joined" || message?.type === "peer-left") && typeof message.nick === "string" && /^\d{5,25}$/.test(message.nick)) {
                 // peer-joined também vai para o draw: o dono da live reanuncia quem pode anotar.
                 if (message.type === "peer-joined" && message.nick !== user?.id) { peers.add(message.nick); drawListeners.forEach(listener => listener(message)); }
-                else peers.delete(message.nick);
+                else { peers.delete(message.nick); p2pReady.delete(message.nick); }
+                return;
+            }
+            if (typeof message?.type === "string" && message.type.startsWith("p2p-") && typeof message.from === "string") {
+                if (message.type === "p2p-ready") p2pReady.add(message.from);
+                else if (message.type === "p2p-gone") p2pReady.delete(message.from);
+                else p2pListeners.forEach(listener => listener(message));
                 return;
             }
             if (message?.type === "soundboard") {
@@ -174,6 +183,7 @@ export function watchParty({ base, fetch, Socket, makeAudio = () => new Audio() 
             clearInterval(heartbeat);
             connected = false;
             peers.clear();
+            p2pReady.clear();
             viewers = [];
             socket = undefined;
             state = null;
@@ -202,6 +212,7 @@ export function watchParty({ base, fetch, Socket, makeAudio = () => new Audio() 
             retryAt = 0;
             connected = false;
             peers.clear();
+            p2pReady.clear();
             title = error = "";
             channel = channelId;
             user = me;
@@ -235,6 +246,11 @@ export function watchParty({ base, fetch, Socket, makeAudio = () => new Audio() 
             return true;
         },
         onSound(listener: (clip: SoundboardClip, from: string) => void) { soundListeners.add(listener); return () => { soundListeners.delete(listener); }; },
+        p2p: {
+            ready: (owner: string) => p2pReady.has(owner),
+            send,
+            on(listener: (message: any) => void) { p2pListeners.add(listener); return () => { p2pListeners.delete(listener); }; }
+        },
         position,
         duration: () => Number.isFinite(media?.duration) ? media!.duration : 0,
         load(id: string) { if (/^[\w-]{11}$/.test(id)) send({ type: "yt", action: "load", videoId: id }); },

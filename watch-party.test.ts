@@ -194,3 +194,40 @@ test("jam aplica snapshot tardio, controles, troca durante download e limpeza", 
         assert.match(sockets[1].url, /watch%3A654321/);
     } finally { player.connect(); player.attach(); }
 });
+
+test("p2p: donos prontos entram e saem pela sala e as outras mensagens p2p-* vão para quem negocia", () => {
+    const sockets: any[] = [], sent: any[] = [], heard: any[] = [];
+    class Socket {
+        readyState = 1;
+        onopen?: () => void;
+        onmessage?: (event: any) => void;
+        onclose?: () => void;
+        constructor() { sockets.push(this); }
+        send(data: string) { sent.push(JSON.parse(data)); }
+        close() { this.onclose?.(); }
+    }
+    const player = watchParty({ base: () => "https://tv.example", fetch: async () => { throw new Error("sem download"); }, Socket: Socket as any });
+    const message = (value: object) => sockets.at(-1).onmessage({ data: JSON.stringify(value) });
+    const stop = player.p2p.on(value => heard.push(value));
+    try {
+        player.connect("123456", { id: "111111", name: "Ana" });
+        sockets[0].onopen();
+        message({ type: "p2p-ready", from: "222222", to: "111111" });
+        message({ type: "p2p-ready", from: "333333", to: "111111" });
+        message({ type: "p2p-ready", to: "111111" });
+        assert.ok(player.p2p.ready("222222") && player.p2p.ready("333333"));
+        message({ type: "p2p-gone", from: "333333", to: "111111" });
+        assert.equal(player.p2p.ready("333333"), false);
+        message({ type: "peer-left", nick: "222222" });
+        assert.equal(player.p2p.ready("222222"), false);
+        message({ type: "p2p-ready", from: "222222", to: "111111" });
+        message({ type: "p2p-answer", from: "222222", sdp: "x" });
+        assert.deepEqual(heard, [{ type: "p2p-answer", from: "222222", sdp: "x" }]);
+        sent.length = 0;
+        player.p2p.send({ type: "p2p-offer", to: "222222", sdp: "y" });
+        assert.deepEqual(sent, [{ type: "p2p-offer", to: "222222", sdp: "y" }]);
+        // Reconexão: o dono volta a avisar quando nos vir entrar de novo.
+        sockets[0].onclose();
+        assert.equal(player.p2p.ready("222222"), false);
+    } finally { stop(); player.connect(); }
+});

@@ -309,5 +309,20 @@ export function showReplay(_: IpcMainInvokeEvent, file: string) {
     if (typeof file === "string" && dirname(file) === replayFolder()) shell.showItemInFolder(file);
 }
 
+// Prioridade de GPU do processo de GPU do cliente durante a live, como o Fluxer: com um jogo saturando a placa, a
+// captura e o encoder de hardware entram na fila atrás dele e a live perde quadros. HIGH (4) dispensa administrador;
+// NORMAL (2) volta ao fim. Só Windows.
+const GPU_PRIORITY = `Add-Type -Name Gpu -Namespace FockyTV -MemberDefinition '[DllImport("gdi32.dll")] public static extern int D3DKMTSetProcessSchedulingPriorityClass(IntPtr process, int priority);'
+foreach ($id in $env:FOCKYTV_PIDS.Split(',')) { [FockyTV.Gpu]::D3DKMTSetProcessSchedulingPriorityClass([Diagnostics.Process]::GetProcessById([int]$id).Handle, [int]$env:FOCKYTV_GPU_PRIORITY) }`;
+
+export async function gpuPriority(_: IpcMainInvokeEvent, high: boolean) {
+    if (process.platform !== "win32") return;
+    const pids = app.getAppMetrics().filter(({ type }) => type === "GPU").map(({ pid }) => pid);
+    if (!pids.length) return;
+    await promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(GPU_PRIORITY, "utf16le").toString("base64")], {
+        env: { ...process.env, FOCKYTV_PIDS: pids.join(","), FOCKYTV_GPU_PRIORITY: high ? "4" : "2" }, timeout: 15_000, windowsHide: true
+    });
+}
+
 export { readAudio, startAudio, stopAudio } from "./native-audio";
 export { socketClose, socketOpen, socketRead, socketSend } from "./native-socket";
