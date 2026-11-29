@@ -11,7 +11,10 @@ export interface P2PSignal {
 
 export const p2pOptions = {
     peer: () => new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun.cloudflare.com:3478" }] }),
-    gather: 3000, answer: 4000, connect: 8000,
+    // Enquanto o P2P tenta, o Discord conta o prazo dele para a stream ficar pronta (video-stream-receiver-ready-timeout):
+    // com 3 + 4 + 8 s a volta para o servidor chegava depois do prazo (29/11). STUN responde em ~200 ms, a resposta do
+    // gravecord leva até ~1,5 s (o STUN dele) e um par que conecta conecta em 1–2 s.
+    gather: 1500, answer: 3000, connect: 3000,
     // "disconnected" pode voltar sozinho, mas o "failed" do Chromium leva dezenas de segundos: a live ficaria congelada.
     disconnect: 5000
 };

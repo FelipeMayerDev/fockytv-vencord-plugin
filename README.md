@@ -395,8 +395,8 @@ pasta de dados do cliente e é removida nos 45 s seguintes ao início do plugin.
   assistir ou publicar uma live.
 - **P2P experimental (só assistir):** se o dono da live avisa `p2p-ready` na
   sala `watch:<canal>` (hoje só o gravecord), o plugin negocia WebRTC direto com
-  ele (STUN Google/Cloudflare, sem TURN, sem trickle). Recusa, 4 s sem resposta,
-  8 s sem conectar ou queda no meio voltam para o LiveKit sem fechar o tile.
+  ele (STUN Google/Cloudflare, sem TURN, sem trickle). Recusa, 3 s sem resposta,
+  3 s sem conectar ou queda no meio voltam para o LiveKit sem fechar o tile.
   O diagnóstico de vídeo mostra `transport: "P2P"` ou `"servidor"` por amostra;
   o console registra cada passo (`FockyTV P2P:`). O plugin não publica em P2P.
 - No Windows, respeita **Compartilhar áudio** no seletor do Discord. Uma janela
