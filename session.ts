@@ -158,10 +158,11 @@ export class LivePublisher {
         // (encoder H.264 por software) caía para ~4 FPS no benchmark do Windows; assim segura 29 FPS (benchmark.md).
         if (track.kind === "video" && !this.camera) track.contentHint = "motion";
         const videoCodec = track.kind === "video" ? await shareCodec() : "";
-        // AV1/VP9 sem camadas espaciais (o padrão do LiveKit é L3T3, três resoluções codificadas): só temporais.
-        const layers = videoCodec === "av1" || videoCodec === "vp9" ? { scalabilityMode: "L1T3" } : {};
+        // AV1/VP9 sem camadas espaciais (o padrão do LiveKit é L3T3, três resoluções codificadas): só temporais. Com H.264
+        // de reserva, que o servidor só pede quando um espectador não decodifica o principal: o gravecord só tem H.264.
+        const layers = videoCodec === "av1" || videoCodec === "vp9" ? { scalabilityMode: "L1T3", backupCodec: { codec: "h264" } } : {};
         const publication = await this.room.localParticipant.publishTrack(track, track.kind === "video"
-            ? { source: this.camera ? Source.Camera : Source.ScreenShare, videoCodec, ...layers, backupCodec: false, simulcast: false, degradationPreference: "maintain-framerate", videoEncoding: encoding, screenShareEncoding: encoding }
+            ? { source: this.camera ? Source.Camera : Source.ScreenShare, videoCodec, backupCodec: false, ...layers, simulcast: false, degradationPreference: "maintain-framerate", videoEncoding: encoding, screenShareEncoding: encoding }
             : { source: Source.ScreenShareAudio, dtx: false, red: false, forceStereo: true, audioPreset: { maxBitrate: MUSIC_AUDIO_BITRATE } });
         this.tracks.set(track.kind, publication.track);
     }
